@@ -334,6 +334,45 @@ final class SessionDataCodecTest {
   }
 
   @Test
+  @SuppressWarnings("unchecked")
+  void copyStateDeepCopiesNestedMutableValuesAndPreservesTypes() {
+    String json =
+        "{\"z\":1,\"a\":{\"nestedNull\":null,\"big\":123456789012345678901234567890,"
+            + "\"long\":9007199254740993,\"ratio\":1.25,\"flag\":true,"
+            + "\"items\":[{\"label\":\"one\"},null,42]}}";
+    Map<String, Object> original = codec.readState(json);
+    Map<String, Object> copy = SessionDataCodec.copyState(original);
+
+    assertThat(List.copyOf(copy.keySet())).containsExactly("z", "a").inOrder();
+    Map<String, Object> copyNested = (Map<String, Object>) copy.get("a");
+    assertThat(List.copyOf(copyNested.keySet()))
+        .containsExactly("nestedNull", "big", "long", "ratio", "flag", "items")
+        .inOrder();
+    assertThat(copyNested).containsEntry("nestedNull", null);
+    assertThat(copyNested.get("big")).isEqualTo(new BigInteger("123456789012345678901234567890"));
+    assertThat(copyNested.get("long")).isEqualTo(9_007_199_254_740_993L);
+    assertThat(copyNested.get("ratio")).isEqualTo(1.25);
+    assertThat(copyNested.get("flag")).isEqualTo(true);
+    List<Object> copyItems = (List<Object>) copyNested.get("items");
+    assertThat(copyItems.get(1)).isNull();
+    assertThat(copyItems.get(2)).isEqualTo(42);
+
+    // Mutate every mutable level of copy and verify original is unaffected.
+    copy.put("added", "yes");
+    copyNested.put("flag", false);
+    ((Map<String, Object>) copyItems.get(0)).put("label", "mutated");
+    copyItems.add("extra");
+
+    Map<String, Object> originalNested = (Map<String, Object>) original.get("a");
+    List<Object> originalItems = (List<Object>) originalNested.get("items");
+    assertThat(original).doesNotContainKey("added");
+    assertThat(originalNested.get("flag")).isEqualTo(true);
+    assertThat(originalItems).hasSize(3);
+    assertThat((Map<String, Object>) originalItems.get(0)).containsEntry("label", "one");
+    assertThat(originalItems.get(1)).isNull();
+  }
+
+  @Test
   void minimalEventRoundTripsWithZeroTimestampAndEmptyActions() throws Exception {
     Event original = event(Map.of());
 

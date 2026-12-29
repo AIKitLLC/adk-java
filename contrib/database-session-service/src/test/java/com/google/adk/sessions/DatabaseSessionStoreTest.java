@@ -22,11 +22,13 @@ import static org.mockito.Mockito.when;
 
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
+import java.math.BigInteger;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
@@ -245,6 +247,144 @@ final class DatabaseSessionStoreTest {
     }
     SessionException error = assertThrows(SessionException.class, () -> store.list("app", "user"));
     assertThat(error).hasMessageThat().isEqualTo("Unable to decode session state.");
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void listingIsolatesDeeplyNestedSharedStateAndPreservesTypesAcrossSessions() {
+    Map<String, Object> appEntry = new LinkedHashMap<>();
+    appEntry.put("label", "orig");
+    appEntry.put("empty", null);
+    Map<String, Object> appConfig = new LinkedHashMap<>();
+    appConfig.put("entries", List.of(appEntry));
+    appConfig.put("big", new BigInteger("123456789012345678901234567890"));
+    appConfig.put("long", 9_007_199_254_740_993L);
+    appConfig.put("ratio", 1.25);
+    appConfig.put("enabled", true);
+
+    Map<String, Object> userPrefs = new LinkedHashMap<>();
+    userPrefs.put("tags", List.of("alpha", "beta"));
+    userPrefs.put("meta", Map.of("tier", 2));
+
+    create(
+        new SessionKey("app", "user", "s1"),
+        Map.of("app:config", appConfig, "user:prefs", userPrefs));
+    create(new SessionKey("app", "user", "s2"), Map.of("local", "two"));
+    create(new SessionKey("app", "user", "s3"), Map.of("local", "three"));
+
+    List<Session> listed = store.list("app", "user");
+    assertThat(listed.stream().map(Session::id).toList())
+        .containsExactly("s1", "s2", "s3")
+        .inOrder();
+    for (Session session : listed) {
+      assertThat(session.lastUpdateTime()).isEqualTo(Instant.ofEpochMilli(123));
+    }
+
+    // Mutate nested maps and lists on the first session.
+    Map<String, Object> s1Config = (Map<String, Object>) listed.get(0).state().get("app:config");
+    List<Object> s1Entries = (List<Object>) s1Config.get("entries");
+    ((Map<String, Object>) s1Entries.get(0)).put("label", "s1-changed");
+    s1Entries.add("s1-extra");
+    s1Config.put("enabled", false);
+    Map<String, Object> s1Prefs = (Map<String, Object>) listed.get(0).state().get("user:prefs");
+    ((List<Object>) s1Prefs.get("tags")).clear();
+    ((Map<String, Object>) s1Prefs.get("meta")).put("tier", 99);
+
+    // Mutate the last session (which receives the initially decoded maps without an extra copy).
+    Map<String, Object> s3Config = (Map<String, Object>) listed.get(2).state().get("app:config");
+    List<Object> s3Entries = (List<Object>) s3Config.get("entries");
+    ((Map<String, Object>) s3Entries.get(0)).put("label", "s3-changed");
+    Map<String, Object> s3Prefs = (Map<String, Object>) listed.get(2).state().get("user:prefs");
+    ((List<Object>) s3Prefs.get("tags")).add("gamma");
+
+    // The middle session must remain completely untouched with original JSON scalar types.
+    Map<String, Object> s2Config = (Map<String, Object>) listed.get(1).state().get("app:config");
+    assertThat(s2Config.get("big")).isEqualTo(new BigInteger("123456789012345678901234567890"));
+    assertThat(s2Config.get("long")).isEqualTo(9_007_199_254_740_993L);
+    assertThat(s2Config.get("ratio")).isEqualTo(1.25);
+    assertThat(s2Config.get("enabled")).isEqualTo(true);
+    List<Object> s2Entries = (List<Object>) s2Config.get("entries");
+    assertThat(s2Entries).hasSize(1);
+    Map<String, Object> s2Entry = (Map<String, Object>) s2Entries.get(0);
+    assertThat(s2Entry).containsEntry("label", "orig");
+    assertThat(s2Entry).containsEntry("empty", null);
+    Map<String, Object> s2Prefs = (Map<String, Object>) listed.get(1).state().get("user:prefs");
+    assertThat((List<Object>) s2Prefs.get("tags")).containsExactly("alpha", "beta").inOrder();
+    assertThat((Map<String, Object>) s2Prefs.get("meta")).containsEntry("tier", 2);
+  }
+
+  @Test
+  void listingRejectsCorruptOrMissingSharedStateDocuments() throws Exception {
+    create(key, Map.of("app:k", "v", "user:k", "u"));
+    create(new SessionKey("app", "user", "other"), Map.of());
+
+    try (Connection connection = source.getConnection();
+        var statement = connection.createStatement()) {
+      statement.executeUpdate("DELETE FROM user_states");
+    }
+    SessionException missingUser =
+        assertThrows(SessionException.class, () -> store.list("app", "user"));
+    assertThat(missingUser).hasMessageThat().isEqualTo("Unable to decode session state.");
+
+    // SQLite enforces json_valid(state) AND json_type(state) = 'object' via CHECK, so recreate the
+    // isolated temp-DB tables without the CHECK constraint to verify store.list() rejects corrupt
+    // JSON returned from shared state columns.
+    try (Connection connection = source.getConnection();
+        var statement = connection.createStatement()) {
+      statement.executeUpdate("DROP TABLE user_states");
+      statement.executeUpdate("CREATE TABLE user_states (app_name TEXT, user_id TEXT, state TEXT)");
+      statement.executeUpdate("INSERT INTO user_states VALUES ('app', 'user', '[]')");
+    }
+    SessionException corruptUser =
+        assertThrows(SessionException.class, () -> store.list("app", "user"));
+    assertThat(corruptUser).hasMessageThat().isEqualTo("Unable to decode session state.");
+
+    try (Connection connection = source.getConnection();
+        var statement = connection.createStatement()) {
+      statement.executeUpdate("UPDATE user_states SET state='{\"k\":\"u\"}'");
+      statement.executeUpdate("DROP TABLE app_states");
+      statement.executeUpdate("CREATE TABLE app_states (app_name TEXT, state TEXT)");
+      statement.executeUpdate("INSERT INTO app_states VALUES ('app', '{bad-json')");
+    }
+    SessionException corruptApp =
+        assertThrows(SessionException.class, () -> store.list("app", "user"));
+    assertThat(corruptApp).hasMessageThat().isEqualTo("Unable to decode session state.");
+
+    try (Connection connection = source.getConnection();
+        var statement = connection.createStatement()) {
+      statement.executeUpdate("UPDATE app_states SET state=NULL");
+    }
+    SessionException nullApp =
+        assertThrows(SessionException.class, () -> store.list("app", "user"));
+    assertThat(nullApp).hasMessageThat().isEqualTo("Unable to decode session state.");
+  }
+
+  @Test
+  void positionalReadsPreserveLoadAndEventSequenceBehavior() {
+    create(key, Map.of("app:theme", "dark", "user:name", "Ada", "local", 7));
+    Instant t1 = Instant.ofEpochMilli(1000);
+    Instant t2 = Instant.ofEpochMilli(2000);
+    Event e1 = Event.builder().id("e1").timestamp(1000).build();
+    Event e2 = Event.builder().id("e2").timestamp(2000).build();
+
+    store.append(key, null, e1, Map.of(), t1, "inv-1");
+    store.append(key, "e1", e2, Map.of(), t2, "inv-2");
+
+    Session loaded = load(key);
+    assertThat(loaded.id()).isEqualTo("session");
+    assertThat(loaded.lastUpdateTime()).isEqualTo(t2);
+    assertThat(loaded.state())
+        .containsExactly("app:theme", "dark", "user:name", "Ada", "local", 7);
+    assertThat(store.listEvents(key).stream().map(Event::id).toList())
+        .containsExactly("e1", "e2")
+        .inOrder();
+
+    Event e3 = Event.builder().id("e3").timestamp(3000).build();
+    SessionException stale =
+        assertThrows(
+            SessionException.class,
+            () -> store.append(key, "e1", e3, Map.of(), Instant.ofEpochMilli(3000), "inv-3"));
+    assertThat(stale).hasMessageThat().contains("stale");
   }
 
   @Test
