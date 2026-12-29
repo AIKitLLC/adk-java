@@ -27,8 +27,10 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.adk.JsonBaseModel;
 import com.google.adk.events.Event;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jspecify.annotations.Nullable;
@@ -312,6 +314,32 @@ final class SessionDataCodec {
       }
     });
     return active;
+  }
+
+  /**
+   * Returns a deep mutable copy of a decoded state document so separate sessions never share nested
+   * maps or lists. Preserves map key order and JSON scalar types (including nested {@code null}s).
+   */
+  static Map<String, Object> copyState(Map<String, Object> state) {
+    Map<String, Object> copy = new LinkedHashMap<>();
+    state.forEach((key, value) -> copy.put(key, copyValue(value)));
+    return copy;
+  }
+
+  private static @Nullable Object copyValue(@Nullable Object value) {
+    if (value instanceof Map<?, ?> map) {
+      Map<Object, Object> copy = new LinkedHashMap<>();
+      map.forEach((key, entry) -> copy.put(key, copyValue(entry)));
+      return copy;
+    }
+    if (value instanceof List<?> list) {
+      List<Object> copy = new ArrayList<>(list.size());
+      for (Object item : list) {
+        copy.add(copyValue(item));
+      }
+      return copy;
+    }
+    return value;
   }
 
   /** Parses one JSON object into maps, lists and scalar values. */

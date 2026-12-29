@@ -88,12 +88,21 @@ final class DatabaseTime {
     }
   }
 
-  /** Reads a time column, taking the stored date and time to be UTC. */
+  /** Reads a time column by name, taking the stored date and time to be UTC. */
   static Instant read(ResultSet rows, String column, Dialect dialect) throws SQLException {
     LocalDateTime utc =
         dialect == Dialect.SQLITE
             ? LocalDateTime.parse(rows.getString(column), SQLITE_FORMAT)
             : rows.getObject(column, LocalDateTime.class);
+    return utc.toInstant(ZoneOffset.UTC);
+  }
+
+  /** Reads a time column by 1-based index, taking the stored date and time to be UTC. */
+  static Instant read(ResultSet rows, int columnIndex, Dialect dialect) throws SQLException {
+    LocalDateTime utc =
+        dialect == Dialect.SQLITE
+            ? LocalDateTime.parse(rows.getString(columnIndex), SQLITE_FORMAT)
+            : rows.getObject(columnIndex, LocalDateTime.class);
     return utc.toInstant(ZoneOffset.UTC);
   }
 }

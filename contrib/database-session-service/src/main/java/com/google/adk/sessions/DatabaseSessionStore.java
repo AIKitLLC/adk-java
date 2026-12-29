@@ -195,7 +195,7 @@ final class DatabaseSessionStore {
                     new Row(
                         found.getString(1),
                         found.getString(2),
-                        DatabaseTime.read(found, "update_time", dialect)));
+                        DatabaseTime.read(found, 3, dialect)));
               }
             }
           }
@@ -219,9 +219,20 @@ final class DatabaseSessionStore {
               userState = shared.getString(2);
             }
           }
-          for (Row row : rows) {
+          Map<String, Object> decodedApp = codec.readState(appState);
+          Map<String, Object> decodedUser = codec.readState(userState);
+          for (int i = 0; i < rows.size(); i++) {
+            Row row = rows.get(i);
+            boolean copyShared = i + 1 < rows.size();
             sessions.add(
-                session(row.id(), app, user, row.updateTime(), appState, userState, row.state()));
+                session(
+                    row.id(),
+                    app,
+                    user,
+                    row.updateTime(),
+                    copyShared ? SessionDataCodec.copyState(decodedApp) : decodedApp,
+                    copyShared ? SessionDataCodec.copyState(decodedUser) : decodedUser,
+                    codec.readState(row.state())));
           }
           return sessions;
         });
@@ -393,38 +404,35 @@ final class DatabaseSessionStore {
       try (ResultSet rows = query.executeQuery()) {
         return rows.next()
             ? session(
-                rows.getString("id"),
+                rows.getString(1),
                 key.appName(),
                 key.userId(),
-                DatabaseTime.read(rows, "update_time", dialect),
-                rows.getString("app_state"),
-                rows.getString("user_state"),
-                rows.getString("local_state"))
+                DatabaseTime.read(rows, 3, dialect),
+                codec.readState(rows.getString(4)),
+                codec.readState(rows.getString(5)),
+                codec.readState(rows.getString(2)))
             : null;
       }
     }
   }
 
   /**
-   * Builds a session from its three stored documents. They are decoded for this session alone, so
-   * that no two sessions share a value, and a NULL document (a missing shared row) fails to decode
-   * instead of being read as empty state.
+   * Builds a session from its three decoded documents. Callers must pass maps owned exclusively by
+   * this session so that no two sessions share a mutable nested value.
    */
   private Session session(
       String id,
       String app,
       String user,
       Instant updateTime,
-      @Nullable String appState,
-      @Nullable String userState,
-      @Nullable String localState) {
+      Map<String, Object> appState,
+      Map<String, Object> userState,
+      Map<String, Object> localState) {
     return Session.builder(id)
         .appName(app)
         .userId(user)
         .lastUpdateTime(updateTime)
-        .state(
-            codec.mergeState(
-                codec.readState(appState), codec.readState(userState), codec.readState(localState)))
+        .state(codec.mergeState(appState, userState, localState))
         .build();
   }
 
@@ -532,13 +540,13 @@ final class DatabaseSessionStore {
       bindScope(query, key);
       try (ResultSet rows = query.executeQuery()) {
         boolean hasTail = rows.next();
-        String actual = hasTail ? rows.getString("id") : null;
+        String actual = hasTail ? rows.getString(1) : null;
         // Both empty, or the same last event. Anything else means the caller's copy is behind
         // the stored history, or was loaded with a filter that cut its end off.
         if (!Objects.equals(actual, expectedTailId)) {
           throw new Rejected(Reason.STALE);
         }
-        long sequence = hasTail ? rows.getLong("event_sequence") : 0;
+        long sequence = hasTail ? rows.getLong(2) : 0;
         if (sequence == Long.MAX_VALUE) {
           throw new Rejected(Reason.SEQUENCE_EXHAUSTED);
         }
